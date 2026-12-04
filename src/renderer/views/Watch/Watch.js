@@ -148,6 +148,7 @@ export default defineComponent({
       /** @type {object|null} */
       localVideoInfo: null,
       sabrRecoveryAttempts: 0,
+      sabrRecoveryInProgress: false,
       legacyFormats: [],
       captions: [],
       /** @type {import('youtubei.js').Misc.Format[]} */
@@ -2007,23 +2008,51 @@ export default defineComponent({
     }, 1000),
 
     async onSabrReloadRequested() {
-      if (this.sabrRecoveryAttempts > 0) {
-        if (this.localVideoInfo?.info?.streaming_data) {
-          this.manifestSrc = await this.createLocalDashManifest(this.localVideoInfo.info)
+      if (this.sabrRecoveryInProgress || this.isReloadingView) { return }
+      this.sabrRecoveryInProgress = true
+      const videoId = this.videoId
+
+      try {
+        if (this.sabrRecoveryAttempts > 0) {
+          if (!this.localVideoInfo?.info?.streaming_data) {
+            throw new Error('SABR recovery failed and no alternate stream is available.')
+          }
+
+          // Build the replacement before tearing down the old player.
+          const manifest = await this.createLocalDashManifest(this.localVideoInfo.info)
+          if (this.videoId !== videoId) { return }
+          const timestamp = this.getTimestamp()
+
+          // Changing dash to dash does not trigger the child's format watcher.
+          // Finish asynchronous teardown before unmounting, then mount a fresh
+          // player with the new transport and the previous playback position.
+          if (this.$refs.player) { await this.destroyPlayer() }
+          if (this.videoId !== videoId) { return }
+          this.isLoading = true
+          await this.$nextTick()
+          this.manifestSrc = manifest
           this.manifestMimeType = MANIFEST_TYPE_DASH
           this.sabrData = null
           this.activeFormat = 'dash'
-          showToast('SABR recovery failed. Switched to DASH playback.')
-        } else {
-          showToast('SABR recovery failed and no DASH stream is available.')
+          this.oneTimeTimestamp = timestamp
+          this.videoPlayerLoaded = false
+          this.isLoading = false
+          showToast('SABR recovery failed. Retrying with DASH playback.')
+          return
         }
-        return
-      }
 
-      this.sabrRecoveryAttempts += 1
-      showToast('Refreshing SABR playback once')
-      await this.saveWatchProgressForReload()
-      await this.reloadView()
+        this.sabrRecoveryAttempts += 1
+        showToast('Refreshing SABR playback once')
+        await this.saveWatchProgressForReload()
+        if (this.videoId === videoId) { await this.reloadView() }
+      } catch (error) {
+        if (this.videoId === videoId) {
+          this.isLoading = false
+          this.errorMessage = `Playback recovery failed: ${error.message || error}`
+        }
+      } finally {
+        this.sabrRecoveryInProgress = false
+      }
     },
 
     ...mapActions([

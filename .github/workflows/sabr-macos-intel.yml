@@ -30,7 +30,7 @@ jobs:
           shasum -a 256 build/*.dmg > build/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeTube-0.26.0-nightly-3-mac-x64
+          name: FreeTube-0.26.0-nightly-4-mac-x64
           path: |
             build/*.dmg
             build/SHA256SUMS.txt
