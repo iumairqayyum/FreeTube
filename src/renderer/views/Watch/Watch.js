@@ -145,6 +145,9 @@ export default defineComponent({
       manifestMimeType: MANIFEST_TYPE_DASH,
       /** @type {SabrData | null} */
       sabrData: null,
+      /** @type {object|null} */
+      localVideoInfo: null,
+      sabrRecoveryAttempts: 0,
       legacyFormats: [],
       captions: [],
       /** @type {import('youtubei.js').Misc.Format[]} */
@@ -337,7 +340,10 @@ export default defineComponent({
     }
   },
   watch: {
-    async $route() {
+    async $route(newRoute, oldRoute) {
+      if (newRoute.params.id !== oldRoute.params.id) {
+        this.sabrRecoveryAttempts = 0
+      }
       await this.reloadView()
     },
     userPlaylistsReady() {
@@ -429,6 +435,7 @@ export default defineComponent({
       this.manifestSrc = null
       this.manifestMimeType = MANIFEST_TYPE_DASH
       this.sabrData = null
+      this.localVideoInfo = null
       this.legacyFormats = []
       this.captions = []
       this.vrProjection = null
@@ -514,6 +521,7 @@ export default defineComponent({
 
       try {
         const videoInfo = await getLocalVideoInfo(this.videoId)
+        this.localVideoInfo = videoInfo
         const { info: result, poToken, clientInfo, adEndTimeUnixMs, contentDisclosures } = videoInfo
 
         const playabilityStatus = result.playability_status
@@ -1999,7 +2007,21 @@ export default defineComponent({
     }, 1000),
 
     async onSabrReloadRequested() {
-      showToast('Reloading player according to SABR request')
+      if (this.sabrRecoveryAttempts > 0) {
+        if (this.localVideoInfo?.info?.streaming_data) {
+          this.manifestSrc = await this.createLocalDashManifest(this.localVideoInfo.info)
+          this.manifestMimeType = MANIFEST_TYPE_DASH
+          this.sabrData = null
+          this.activeFormat = 'dash'
+          showToast('SABR recovery failed. Switched to DASH playback.')
+        } else {
+          showToast('SABR recovery failed and no DASH stream is available.')
+        }
+        return
+      }
+
+      this.sabrRecoveryAttempts += 1
+      showToast('Refreshing SABR playback once')
       await this.saveWatchProgressForReload()
       await this.reloadView()
     },
