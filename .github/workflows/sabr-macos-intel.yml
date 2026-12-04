@@ -1,0 +1,37 @@
+name: SABR Intel DMG
+on:
+  push:
+    branches: [fix/sabr-reload]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dmg:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@11.25.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec eslint --config eslint.config.mjs src/renderer/views/Watch/Watch.js
+      - run: pnpm run pack
+      - name: Package Intel DMG
+        run: pnpm exec electron-builder --config _scripts/ebuilder.config.mjs --mac dmg --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Verify Intel application
+        run: |
+          test -f build/mac/FreeTube.app/Contents/MacOS/FreeTube
+          lipo -archs build/mac/FreeTube.app/Contents/MacOS/FreeTube | grep -w x86_64
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/mac/FreeTube.app/Contents/Info.plist
+          shasum -a 256 build/*.dmg > build/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeTube-0.26.0-nightly-3-mac-x64
+          path: |
+            build/*.dmg
+            build/SHA256SUMS.txt
+          if-no-files-found: error
