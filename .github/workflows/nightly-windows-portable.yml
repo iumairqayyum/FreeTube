@@ -1,0 +1,155 @@
+name: Nightly Windows portable
+on:
+  push:
+    branches: [build/windows-portable-nightly-4]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@11.25.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run pack
+      - name: Configure portable data before loading FreeTube
+        run: |
+          @'
+          const { app, dialog } = require('electron')
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const data = path.join(path.dirname(process.execPath), 'Data')
+          try {
+            fs.mkdirSync(data, { recursive: true })
+            fs.accessSync(data, fs.constants.W_OK)
+            app.setPath('userData', data)
+            app.setPath('sessionData', data)
+          } catch (error) {
+            dialog.showErrorBox('FreeTube portable data unavailable',
+              'Move the whole FreeTube folder to a writable location. Your data has not been reset.\n\n' + error.message)
+            app.exit(1)
+            throw error
+          }
+          require('./main.js')
+          '@ | Set-Content dist/portable-main.cjs -Encoding utf8
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json'));p.main='./dist/portable-main.cjs';fs.writeFileSync('package.json',JSON.stringify(p,null,2))"
+          node --check dist/portable-main.cjs
+      - name: Test portable bootstrap isolation and failure handling
+        run: |
+          @'
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs')
+          const vm = require('node:vm')
+          const path = require('node:path')
+          const source = fs.readFileSync('dist/portable-main.cjs', 'utf8')
+          function run(fail) {
+            const calls = []
+            const app = {
+              setPath: (key, value) => calls.push([key, value]),
+              exit: code => calls.push(['exit', code])
+            }
+            const mockFs = {
+              constants: { W_OK: 2 },
+              mkdirSync: () => { if (fail) throw Error('Read-only drive') },
+              accessSync: () => {}
+            }
+            const context = {
+              process: { execPath: 'D:\\Portable Apps\\FreeTube\\FreeTube.exe' },
+              require: name => {
+                if (name === 'electron') return { app, dialog: { showErrorBox: () => calls.push(['error']) } }
+                if (name === 'node:fs') return mockFs
+                if (name === 'node:path') return path.win32
+                if (name === './main.js') { calls.push(['main']); return {} }
+                throw Error(name)
+              }
+            }
+            if (fail) assert.throws(() => vm.runInNewContext(source, context), /Read-only drive/)
+            else vm.runInNewContext(source, context)
+            return calls
+          }
+          assert.deepEqual(run(false), [
+            ['userData', 'D:\\Portable Apps\\FreeTube\\Data'],
+            ['sessionData', 'D:\\Portable Apps\\FreeTube\\Data'],
+            ['main']
+          ])
+          assert.deepEqual(run(true), [['error'], ['exit', 1]])
+          console.log('Portable bootstrap tests passed')
+          '@ | Set-Content portable-test.cjs -Encoding utf8
+          node portable-test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Portable bootstrap tests failed' }
+      - name: Package Windows x64 folder
+        run: pnpm exec electron-builder --config _scripts/ebuilder.config.mjs --win --x64 --dir --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Smoke test packaged app and data persistence
+        run: |
+          $appDir = Resolve-Path build/win-unpacked
+          $exe = Join-Path $appDir FreeTube.exe
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $peOffset + 4) -ne 0x8664) { throw 'Not an x64 executable' }
+          $dataDir = Join-Path $appDir Data
+          New-Item -ItemType Directory -Force $dataDir | Out-Null
+          $sentinel = Join-Path $dataDir preserve-me.txt
+          Set-Content $sentinel 'portable-persistence-test'
+          1..2 | ForEach-Object {
+            $process = Start-Process -FilePath $exe -PassThru
+            try {
+              $deadline = (Get-Date).AddSeconds(40)
+              do {
+                Start-Sleep -Seconds 2
+                $process.Refresh()
+                if ($process.HasExited) { throw 'FreeTube exited before smoke test completed' }
+                $settings = Join-Path $dataDir settings.db
+              } until ((Test-Path $settings) -or ((Get-Date) -gt $deadline))
+              if (!(Test-Path $settings)) { throw 'Portable settings database was not created' }
+              if ((Get-Content $sentinel -Raw).Trim() -ne 'portable-persistence-test') { throw 'Existing portable data changed' }
+              if ($process.CloseMainWindow()) { $process.WaitForExit(10000) | Out-Null }
+            } finally {
+              if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
+            }
+          }
+          Remove-Item $dataDir -Recurse -Force
+      - name: Create portable ZIP and checksum
+        run: |
+          @'
+          FreeTube 0.26.0-nightly-4 - Windows x64 portable
+          
+          Extract the entire ZIP to a writable folder, then open FreeTube.exe.
+          Keep the whole folder together. Personal data is stored in Data beside FreeTube.exe.
+          No Mac data is included in this download.
+          
+          Backup: quit FreeTube and copy the entire Data folder.
+          Update: extract a new build separately, quit both apps, and COPY your Data folder into the new folder.
+          Do not replace an existing Data folder without backing it up first.
+          
+          Mac migration (when the Mac backup is available):
+          Quit FreeTube on both computers and keep backups of both profiles.
+          From the Mac FreeTube application data folder, copy settings.db, profiles.db,
+          playlists.db, history.db and search-history.db to this application's Data folder.
+          Do not copy Mac caches. Mac-specific download/external-player paths need updating on Windows.
+          This copies a profile; it does not merge two histories or keep computers synced.
+          Verify subscriptions, playlists and history before deleting any backup.
+          
+          This build preserves the existing nightly-4 playback code.
+          Full playback and Windows 10 compatibility still require testing on your PC.
+          '@ | Set-Content build/win-unpacked/README-portable.txt -Encoding utf8
+          Compress-Archive -Path build/win-unpacked/* -DestinationPath build/FreeTube-0.26.0-nightly-4-win-x64-portable.zip
+          $zip = Get-Item build/FreeTube-0.26.0-nightly-4-win-x64-portable.zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($zip.Name)" | Set-Content build/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeTube-0.26.0-nightly-4-win-x64-portable
+          path: |
+            build/FreeTube-0.26.0-nightly-4-win-x64-portable.zip
+            build/SHA256SUMS.txt
+          if-no-files-found: error
